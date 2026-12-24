@@ -1,0 +1,930 @@
+Compact sparse retrieval from query encoders
+=============================================
+
+1. Compiling a portable dictionary
+----------------------------------
+
+A frozen query encoder supplies two representations of each English word.
+One estimates the word's informativeness. The other supplies up to four
+related terms. After conversion, a sparse encoder represents a text with
+word and stem counts, related stems, adjacent pairs and selected character
+fragments. The score also accounts for the position of matched phrases,
+capitalization and sentence boundaries. A phrase can match even when
+one word has been replaced by a semantic neighbor.
+
+The document encoder stores several ways of weighting the same stem.
+A factual question can favor definitions near the start of a passage.
+A longer query can reward terms that recur in separate parts of a
+document. A claim can favor passages with a broader vocabulary. The query
+selects the appropriate coordinates. Every query scores the same stored
+document vector with a single sparse dot product.
+
+For example, the Nemotron table maps "car" to the stem represented by
+"automobile" with weight 0.412 and to "vehicle" with weight 0.567. A
+document containing "car" can match either query. A separate coordinate
+rewards the exact word. Unfamiliar technical terms can also match through
+shared character fragments without adding them to the dictionary.
+
+Conversion uses only encode_query for both probes and all four teachers.
+The original document encoders are used solely to measure dense retrieval.
+There is no adaptation loss, gradient update or training on matched pairs.
+Model selection used NanoBEIR scores as described in Section 4.
+Each sparse vector depends on its own input and the frozen table. No corpus size, document frequency or average length
+enters inference.
+
+1.1  Dictionary and filtering
+
+The source is the general English frequency distribution in wordfreq 3.1.1
+[1]. It combines sources such as subtitles, Wikipedia, news, books and web
+text. The procedure takes the first 90,000 entries returned by top_n_list
+for English, keeps ASCII alphabetic strings longer than one character and
+retains the first 60,000 of the 84,518 survivors in frequency order. These
+are unique lowercase whole words. A dense encoder may internally split a
+word into several subwords. Its tokenizer does not define the dictionary.
+
+There are two related lists. The 102 hand-selected anchor strings cover
+articles, auxiliaries, prepositions, pronouns, question words, frequent
+generic verbs and contraction fragments. The 96 anchors present in the
+dictionary define a direction in the dense embedding space. The complete
+anchor list is
+
+    a an the and or to but of as in for on at by with from it is into be if
+    its are this that these those your you our my their his her we i he she
+    they has have had was were been so than do does did can could would
+    should may will shall there when what how why where which who whom whose
+    whether no also about some any all them me him being such then more other
+    most each many much out up just get very use using used s t re ve ll don d m
+
+The unigram stop list adds 18 discourse markers, quantifiers and general
+modifiers. These words often organize a sentence without identifying its
+subject. Keeping the anchor direction fixed isolates the effect of this
+extra filtering. The additions are
+
+    although among another both even however include including often
+    particularly several since still therefore thus various while yet
+
+Of the 120 stop strings, 114 occur in the dictionary. This leaves 59,886
+content words and 38,670 distinct content stems. Filtering is deliberately
+limited. For example, "not" remains a content word. Removing "no" can lose
+negation, although the original-word pair channel preserves some such uses.
+
+The English Snowball stemmer (Porter2 via PyStemmer) [2] applies a sequence
+of suffix rules, including removal of inflections and reduction of certain
+derivational endings. The rules use word regions and exceptions. Each stem
+is represented by the first dictionary entry that produces it. Thus "cars"
+and "car" match in the stem channel while remaining distinct word entries.
+This procedure can conflate unrelated terms.
+
+1.2  Query probes and token weights
+
+Each teacher encodes two strings for dictionary word i with its own query
+tokenizer, native query prefix if applicable, and native pooling. The same
+120,000 query inputs are used for each teacher. Normalize each output to
+unit length before computing the following statistics.
+
+    b_i    the bare word, e.g. "car"
+    t_i    the topical phrase, e.g. "information about car"
+
+Only the dense query interface is used in compilation, including for the
+associations later applied to documents. Let z_i be wordfreq's Zipf score,
+the base-10 logarithm of estimated occurrences per billion words. Let
+clip(x,a,b) restrict x to [a,b]. With A the 96 represented anchors, define
+
+    v   = mean(b_i for i in A) - mean(b_i for all i)
+    r_i = clip((6.4 - z_i) / 2.5, 0.12, 1.35)
+    p_i = clip(1.15 - 10 b_i · v, 0.15, 1.30)
+    w_i = sqrt(r_i p_i).
+
+The geometric mean combines general-language rarity with a discount for
+words resembling grammatical anchors. These are fixed heuristics. The
+weights are independent of the collection that will be searched.
+
+1.3  Neighborhoods and indirect links
+
+Let x_i = unit(t_i - mean(t)), with unit denoting Euclidean normalization.
+Find the closest 32 other dictionary entries for each word by cosine,
+in blocks of 512 source rows. Let A be the binary directed adjacency
+matrix. For each of these 32 candidates j, compute
+
+    P_ij = sum_k A_ik A_kj / 32
+    O_ij = sum_k A_ik A_jk / 32
+    s_ij = x_i · x_j + 0.05 O_ij - 0.10 P_ij.
+
+O measures shared outgoing neighbors. P measures the fraction of i's
+neighbors that point to j. Eight shared neighbors raise s by 0.0125,
+whereas eight indirect paths lower it by 0.025. A target that attracts
+links from many words can receive a high path count even if it is only
+loosely related to the source. This rule favors shared context while
+discounting such indirect evidence. It acts on the entire neighborhood
+and can change the ordering of two candidates with equal cosine.
+
+This construction draws on graph diffusion [12], neighborhood normalization
+[19] and work on excessive neighbor popularity in retrieval [20]. Its
+coefficients and directed contrast are design choices tested here. All
+neighbors are words in a fixed external dictionary.
+
+Keep the four highest scores in each row. Let a be the median fourth score
+and b the 75th percentile of first scores across rows, with b at least
+a + 0.000001. The Nemotron values were 0.481189 and 0.791013.
+
+Discard candidates at or below a, pairs sharing a stem, and pairs in which
+either word is a stop word or has fewer than three characters. Map each
+survivor to its target stem j and retain the strongest match per source
+and stem. For combined score s, the directed expansion weight is
+
+    G_ij = clip((s - a) / (b - a), 0, 1).
+
+The graph is directed. Only original word counts generate associations,
+so no expansion can trigger another. The graph, vocabulary, priors and
+configuration are sufficient for inference. The dense model, probe vectors
+and nearest-neighbor search are discarded.
+
+2. Scoring a query and a document
+--------------------------------
+
+Preserve the original text for the position and case rules in Sections 2.4 to 2.8. Lowercase
+the input, split on characters other than Unicode letters and
+numbers, and keep up to 2,048 tokens. Remove single characters and stop
+words to form a content sequence. Its length counts repetitions before any
+expansion. An unknown word first falls back to its known stem representative.
+Otherwise its stem is assigned by CRC32 to one of 524,288 additional slots
+with weight 1.3. These slots also support numbers and identifiers.
+
+Let S count content word IDs and T count content stem IDs. Let E be the
+product of the dictionary portion of S and G. Four disjoint blocks preserve
+different kinds of evidence. For a query of content length n, the base vector
+Q and the raw document counts u have the following components.
+
+    Evidence                         Q                            u
+    Stem and associations            (T + a E) times w            T + E
+    Word form                        0.3 S times w                S
+    Ordered content stem pairs       c times pair counts          pair counts
+    Pairs with a removed token       d times pair counts          pair counts
+
+Here a = 0.5 for n <= 3 and 0.1 otherwise. A short query has fewer
+opportunities to match. "Times w" is coordinatewise multiplication.
+The pair coefficient c is
+0.2 for n <= 3 and 0.4 otherwise. Consecutive content stems can span removed
+words. The coefficient d is 0.1 for n < 12 and 0.3 otherwise. The last
+block counts adjacent original tokens when at least one would be removed.
+Each pair block uses its own H = 1,048,576 slots. For zero-based stem IDs
+i and j, the slot is (2654435761 i + 486187739 j) modulo H. For raw words,
+use CRC32 of the UTF-8 pair joined by one space, modulo H. Hash collisions
+and associations between different senses can add spurious matches.
+Weak query expansion limits the influence of those associations.
+
+2.1  Three term-frequency responses
+
+Write n for the number of query content tokens and L for the document
+content length, including repetitions before expansion. Define the fixed
+length ratio R and short-text factor t by
+
+    R = clip(L, 1, 240) / 60
+    t = max(0, 1 - L / 24).
+
+For each raw document coordinate u in the four blocks above, compute
+
+    F1(u) = 2 u / (u + R^0.6)
+    F2(u) = (1 - 0.5 t) [1.5 u / (u + 0.5 R) + 0.05 min(u, 1)]
+    F3(u) = 3 u / (u + 2 R^1.5).
+
+All three responses preserve zeros. F1 uses moderate length normalization.
+F2 saturates earlier near the reference length. Its small bonus follows
+the lower-bound principle of BM25+ [7], with proportional credit for a
+fractional semantic association. F3 applies stronger length normalization
+for long queries, where many different overlaps can accumulate in lengthy
+documents. This is a heuristic and can favor unusually short documents.
+
+Let B count unexpanded stems in the first ceil(L / 3) content positions,
+with zeros in the other blocks. This gives modest extra weight to words
+introduced early without relying on titles or sentence segmentation.
+
+    D1 = (1 - 0.1 t) [F1(u) + 0.05 F1(B)]
+    D2 = (1 - 0.1 t) [F2(u) + 0.05 F2(B)]
+    D3 = F3(u).
+
+2.2  Matching unfamiliar words
+
+For each content word, add start and end markers ^ and $. The padded word
+"kinase", for example, has the four-character fragments ^kin, kina, inas,
+nase and ase$. Use CRC32 modulo 1,048,576 to map fragments to coordinates.
+For content words of length at least five the document counts the first
+two and last two fragments. Count a position once if these windows overlap.
+If f is a fragment count, its document value is
+
+    D4 = 2 f / (f + R^0.75).
+
+The query emits fragments only for content words of length at least six
+absent from the surface dictionary, even if a stem representative exists.
+Each occurrence contributes 1.5 divided by the original word length to each
+of its fragment coordinates. Sum these contributions to form Q4. This
+asymmetry keeps familiar query words from triggering broad substring matches.
+The channel can still reward accidental spelling similarities.
+
+2.3  Phrase expansion in the query
+
+Matching a related word in isolation can reward the wrong sense of a word.
+The query therefore offers partial credit for substituting one term while
+holding its neighbor fixed. In a lowercase query such as "car insurance",
+the word "car" proposes "automobile insurance" and "vehicle insurance".
+The Nemotron contributions to these pair counts are approximately 0.165
+and 0.227. The full stored document vector is independent of the query.
+
+For each adjacent content pair, start with the weight c in Section 2.
+In an all-lowercase query (Python islower), use the original token IDs to
+look up outgoing graph edges on each side. For an edge of weight e, add
+0.4 e to the pair formed from the target stem and the unchanged adjacent
+stem. Do this for either side separately. The new pairs never generate
+further substitutions. If the query ends in a period after trimming
+trailing whitespace, also add 0.4 to the reversed pair. This relaxes word
+order for declarative text. Both rules can apply. Sum all contributions
+in the existing content-pair block. This requires no new document fields
+for the substitutions. Related terms can still have incompatible senses,
+and reversing a pair can reverse the meaning of a relation.
+
+2.4  Agreement near the start of both texts
+
+The first few words often identify the subject of a claim or the entity
+being described. A separate stem field gives both positions a role in the
+score. The field draws on field weighting [10] and complements the lead
+bonus in Section 2.1, which treats all query positions alike.
+
+For a query with at least three content tokens, enable this field if its
+last non-whitespace character is a period, or if both conditions below hold.
+
+  * The text contains a question mark.
+  * The original string after skipping its first character contains a
+    match for the regular expression \b[A-Z][a-z]+.
+
+These English surface cues can miss lowercase names and can mistake a
+sentence boundary for the start of a name. All documents have the field.
+
+For each unexpanded stem j, let p run over its zero-based positions in
+the content sequence. Empty sums are zero.
+
+    Q5_j = 2 w_j min(1, sum_{p < 21} (1 + p)^(-1.5))  when enabled
+         = 0                                           otherwise
+    D5_j = min(1, sum_{p < 14} exp(-p / 3)).
+
+A stem that opens both texts contributes 2 w_j if the field is enabled.
+The cap limits repeated mentions. Storing D5 for every document lets a
+query switch the field on or off without changing the document index.
+
+2.5  Matching a query to the subject of a passage
+
+Two additional fields distinguish a subject mentioned at the beginning
+of a passage from a term mentioned later in the discussion.
+
+For lowercase queries with a question cue, set Q6_j to 0.2 w_j once
+per distinct original stem. Set D6_j to one for the first content stem
+only. A cue is a whole word in {what, where, why, which, who, whose, how,
+when}, or an initial word in {is, does, do, can, will, should, could, are,
+has, was, did, would}. This field allows the key subject to occur anywhere
+in the query.
+
+For queries ending in a period, set Q7 to one per distinct ordered content
+pair. On the document side, consider the content words among the first
+48 raw tokens. For each adjacent pair starting at content position p,
+add exp(-p / 2) to D7 and cap the total at one per hashed coordinate.
+The two sides use the same pair hash in a dedicated field. The cues for
+Q5, Q6 and Q7 use the original query string. The unigram and phrase
+sequences follow the 2,048-token limit. Disabled fields are zero.
+
+2.6  Term weights and sentence boundaries
+
+The term-weighting literature [13] distinguishes local evidence from
+collection-wide specificity. Here, word rarity comes from the fixed
+dictionary. Capitalization and punctuation supply local evidence. This
+uses the idea of context-sensitive term impacts [14,15] with deterministic
+rules and no training on relevance pairs.
+
+For each original stem j, let a_j be the fraction of occurrences written
+in uppercase in the document (Python isupper). Let r_j be one if the query
+contains this stem directly and w_j > 1, and zero otherwise. For each
+side separately, let f_j be the fraction of original occurrences with
+a period, question mark or exclamation mark among the next three characters
+after the word. Fractions are zero when the stem has no direct occurrence.
+This is a soft punctuation test. Initials and decimal points can trigger it.
+
+For each of the three stem responses, the original dot-product contribution
+for coordinate j is multiplied by
+
+    (1 + 0.2 r_j)(1 + 0.2 a_j) + 0.2 f_query,j f_document,j.
+
+The first factor is applied directly to the query stem coordinates and
+the second to the document stem coordinates. Three additional sparse blocks
+hold copies of the unmodified stem responses multiplied by 0.2 f_query
+and f_document respectively. These blocks only add postings for stems
+with punctuation evidence. All other coordinates retain their weights.
+
+2.7  A single sparse dot product
+
+The query chooses the relative importance of the responses. Define
+
+    m = n / (10 + n)
+    g = clip((n - 24) / 24, 0, 1).
+
+Let U1 = b(1-g)(1-m) Q, U2 = (1-g)m Q and U3 = g Q. Set b to 1.5 when
+n >= 8 and to one otherwise. This emphasizes moderate length normalization
+for longer inputs until g takes over. Start with the concatenation
+
+    query     [U1', U2', U3', (1-g) Q4, Q5, Q6, Q7, Bq]
+    document  [D1', D2', D3', D4, D5, D6, D7, Bd].
+
+Primes apply the impact adjustments in Section 2.6. Bq and Bd are the
+three boundary blocks on each side. The next steps modify these vectors
+and append seven stem blocks. All matching remains a single dot product.
+
+2.8  Selecting evidence from the query text
+
+A short claim can require support for several facts. A repetitive passage
+may match the same noun many times without supplying the requested answer.
+Following the distinction between scope and verbosity [21], let U be the
+number of distinct unexpanded document stem IDs, L the full content count,
+and V = U / max(1,L). These quantities require only one document.
+
+Let X and Y be the stem parts of D1' and D2'. Every document includes
+the following four fields. In each formula j is a stem. All occurrence
+fractions use direct content occurrences and are zero when absent.
+
+    C = (0.6 X + 0.4 Y) [1 + 0.2 log(clip(U,5,240) / 60)]
+    F = (0.9 X + 0.1 Y) (0.3 + 0.7 V)
+    T = (0.5 X + 0.5 Y) (1 + 0.3 I - 0.2 S)
+    H = (0.6 X + 0.4 Y) 0.3 E.
+
+Here log is natural. I_j is the fraction before the first period,
+exclamation mark, question mark or newline in the gaps between tokens,
+including the gap before the first token. S_j is the fraction ending in
+ed, ing, ly, er or est. These are inexpensive surface indicators and do
+not determine part of speech. E_j is the fraction within the first three
+content positions, set to zero unless w_j > 0.8. The same stem can have
+different weights in a passage with a broad vocabulary and one that
+repeats a few words. These four vectors are stored once per document.
+
+Query rules inspect the original string and content count. "Lowercase"
+means Python islower(). A claim ends in a period after stripping trailing
+whitespace and contains at most 12 content words. A factual query is a
+lowercase non-claim containing a whole word in {what, where, why, which,
+who, whose, how, when}. A marked question contains a question mark and is
+not lowercase. A title-like input is non-lowercase, contains no question
+mark, ends without a period and has fewer than 24 content words.
+
+Apply the following adjustments to the query.
+
+  * For n <= 3 halve the U1' and U2' stem coordinates in the fallback
+    hash range. Multiply Q4 by 1.5. This trades exact fallback weight
+    for extra tolerance of spelling variation.
+  * For a factual query, omit pairs with a removed token. For a marked
+    question without a capitalized match under Section 2.4, halve content
+    pair weights including rewrites and halve the boundary blocks.
+  * For marked questions, multiply the first two query stem responses by
+    1 + 0.75 N_j, where N_j is the fraction of direct occurrences starting
+    with an uppercase letter after the first raw token.
+
+Let Z be the sum of the two adjusted query stem responses. Put Z in the
+query field corresponding to C, F or T for claims, factual queries or
+title-like inputs, respectively. For C only, multiply Z_j by 1 + 0.4 A_j,
+where A_j is the fraction of direct occurrences at one-based content
+positions p with p/n > 0.66. These three choices replace the original
+two stem blocks. Other inputs retain the original two adjusted blocks.
+For marked questions also put Z in the H field. Zero all unused fields.
+The third stem response and the separate boundary blocks do not switch
+with C, F or T. These tests are heuristics. Case, punctuation and writing
+style need not reliably express the user's intent.
+
+2.9  Answer cues, repeated evidence and query specificity
+
+When a factual question contains no capitalization, proper names in a
+passage may help recover the missing signal. Definition and attribution
+phrases can also indicate a direct answer. To avoid rewarding answer-like
+passages that have no matching stem, modulate F coordinate by coordinate.
+For stem j let P_j be its fraction of direct occurrences starting with an
+uppercase character. Let B_j be the fraction simultaneously among the
+first two content words and the first six raw words. Let d be one when
+the original document contains a whole word matching the case-sensitive
+expression (is|are|was|were|called|means), and zero otherwise. Replace F by
+
+    F*_j = F_j (1 + 0.4 d + 0.25 P_j + 0.5 B_j).
+
+For example, consider the question "what is photosynthesis" and the text
+"Photosynthesis is a process ...". A single mention in this position
+gives P = B = d = 1, hence a factor of 2.15 for this stem. The factor
+applies only to the factual field. This heuristic may favor dictionary
+definitions even when a user wants a more detailed explanation.
+
+The remaining adjustments use five conditions. A keyword query is
+lowercase and neither factual nor a claim. A plain question is a marked
+question without the capitalized match in Section 2.4. Other marked
+questions are called named here. A medium query has 13 to 23 content
+tokens. A brief query has up to three. Apply all applicable factors.
+
+  * Multiply word-form weights for brief queries by 1.5.
+  * Multiply the entire adjacent content-pair block, including rewrites,
+    by 0.9 for keyword inputs, 2 for medium inputs and 0.75 for named
+    questions. Each factor acts independently.
+  * For title-like inputs multiply pairs containing a removed token by
+    1.5 and the character field by 1.75.
+  * Define Z0 as Z before this step. Let J_j be the fraction of direct
+    query occurrences among the first three content positions and S_qj
+    the fraction with an ending in the list defining S. Multiply the
+    first two adjusted query stem responses by
+    1 + 0.5 J_j [medium] - 0.3 S_qj [plain], with [condition] equal
+    to one if true, zero otherwise. Use the adjusted sum for Z in
+    Section 2.8. The separate boundary fields are unchanged.
+
+A recurring term may be spread throughout a passage or repeated within
+one phrase. Inspired by work on passage evidence [22], partition the
+document's content sequence into consecutive, non-overlapping windows
+of 12 tokens starting at the first content position. Retain the final
+partial window. Let K_j count windows containing a direct occurrence of
+j. Several occurrences within one window count once. Define Rq_j and
+Rd_j to indicate at least two direct occurrences on the respective side.
+For M = 0.6 X + 0.4 Y append three aligned stem blocks.
+
+    Query coordinate                     Document coordinate
+    0.4 [keyword] Z0_j                   M_j B_j
+    0.75 [medium] Z0_j                   M_j log(max(1, K_j))
+    0.3 [plain] Z0_j Rq_j                M_j Rd_j
+
+These blocks give credit for a prominent opening, dispersed evidence
+and repetition on both sides. They only store document postings where
+the relevant signal is present. No passage index or second retrieval
+stage is required. All cues are local to the individual text. Only the
+same dictionary priors and edges are reused.
+
+2.10  Compressing repeated responses
+
+For word forms and both pair blocks, combine the first two query blocks
+by summation. Combine the two document responses as 0.4 D1 + 0.6 D2.
+Only one coordinate per item in these blocks is now needed for the first
+two responses. The third response remains separate for long queries.
+The unused second blocks are omitted. An empty input scores
+zero. Scoring never reconstructs text or calls a dense encoder.
+
+3. Parameter budget and retrieval cost
+--------------------------------------
+
+Each row below describes one independent model. The number of stored
+parameters is the sum of nonzero token weights and expansion edges. The
+Shimmer checkpoint [4] stores token weights on its diagonal. For the other
+models the diagonal is free because same-stem edges are excluded. Placing
+the separate token weights there gives an equivalent count. All 60,000
+priors, including filtered entries, count toward the budget.
+
+    Model        Tokens     Priors      Edges      Total   /Shimmer
+    Shimmer      30,000     30,000     46,292     76,292      1.00x
+    Nemotron     60,000     60,000     89,132    149,132      1.95x
+    DenseOn      60,000     60,000     95,993    155,993      2.04x
+    RACINE       60,000     60,000     63,111    123,111      1.61x
+    SimLM        60,000     60,000    101,637    161,637      2.12x
+
+All models satisfy the cap of 228,876 weights. The compiler reserves room
+for two implicit word and stem copies per token in the document unigram
+operator and prunes the weakest edges if needed. These unit copies arise
+from counting and are absent from stored weights. In a separate
+accounting, the document unigram operator alone
+has 119,772 direct increments plus the edge count. Vocabulary strings,
+indices, hash buckets and fixed scalar constants are excluded from both
+counts.
+
+The following thresholds are outcomes of one shared quantile rule.
+Sources and targets count distinct rows and columns containing an edge.
+NPZ bytes include strings, CSR indices and metadata.
+
+    Teacher       Lower     Upper    Sources   Targets   NPZ bytes
+    Nemotron   0.481189  0.791013    45,809    30,078   1,229,765
+    DenseOn    0.497518  0.771900    43,984    29,906   1,253,953
+    RACINE     0.454235  0.990625    34,869    23,159   1,044,201
+    SimLM      0.526805  0.795979    42,205    29,958   1,297,303
+
+There are 16,224,352 possible sparse coordinates. With W = 584,288
+dictionary and fallback positions and H = 1,048,576 positions per hash
+block, the dimension is 17W + 6H. Most coordinates are zero.
+The dimensions are addresses generated by the scoring algorithm. None
+requires an additional learned table. The following averages count active
+coordinates separately across all queries and all documents.
+
+    Model                     Query   Document
+    Shimmer                   21.15     272.16
+    baseline                  98.99    1466.45
+    answer_only               98.99    1466.45
+    Nemotron_sparse          102.30    1493.41
+    DenseOn_sparse           102.08    1472.56
+    RACINE_sparse             92.63    1324.31
+    SimLM_sparse              98.24    1411.91
+
+The Nemotron conversion emits 5.49 times as many document postings as
+Shimmer on average. The three localized stem fields add 26.97 nonzeros per
+document over the baseline defined in Section 5.3. The models
+are deployed independently. The weight
+budget applies to the dictionary. Index size depends on the postings
+and their compression. Serving latency and index bytes were not measured.
+
+4. Experimental design
+----------------------
+
+The experiment uses all 13 NanoBEIR datasets [5], 649 nonempty judged
+queries and 56,352 nonempty document texts. Each dataset contributes 50
+queries except Touche2020, with 49. The evaluator reads the text field
+and retains matching query and document IDs. Relevance is binary. Seven
+SCIDOCS judgments refer to documents missing after filtering. All systems
+include these judgments in recall and ideal DCG denominators.
+
+The original retrievers are evaluated with their native input formats.
+The query column also defines the exact interface used for every token
+probe. Limits include special tokens.
+
+    Teacher        Query                  Document               Limit Q/D
+    Nemotron [16]  "query: " prefix       "passage: " prefix     32768/32768
+    DenseOn [3]    "query: " prefix       "document: " prefix       512/512
+    RACINE  [8]    "[Q] " prefix          "[D] " prefix           8192/8192
+    SimLM   [9]    Single sequence        "-" paired with text      32/144
+
+RACINE uses the released level-5 lexical normalization and tokenizer,
+including stemming and stop-word removal. Consequently different surface
+probes can become identical. The conversion still uses the shared English
+dictionary. SimLM follows the model card's missing-title convention.
+
+DenseOn, RACINE and SimLM use normalized 768-dimensional CLS vectors.
+Nemotron denotes nvidia/Nemotron-3-Embed-8B-BF16 throughout. It uses
+bidirectional attention, masked mean pooling over all valid tokens
+including the prefix, and normalization of the resulting 4,096-dimensional
+vector. The dense score is cosine similarity in every case. The dense
+teachers retain their own pretrained behavior and input limits.
+
+Shimmer uses the original Model2Vec SparseStaticModel.
+Sparse systems use exact dot products over the same full document sets.
+No dense scores, query logs or target collection statistics enter the
+sparse encoder. The Python evaluator follows Sentence Transformers'
+retrieval metrics [6], breaking ties by original corpus order.
+
+nDCG@10 divides the sum of binary gains discounted by 1/log2(rank + 1)
+over the first ten positions by ideal DCG. Recall@100 divides relevant
+hits in the first 100 by the number of judged relevant documents. The
+macro mean averages queries within each dataset and then gives all 13
+datasets equal weight.
+
+The design search used the Nemotron query encoder exclusively. The
+experiments considered the positions of first mentions, capitalization,
+matching suffixes, the number of distinct neighboring words, recurrence
+in sentences or fixed windows, graph reciprocity, the strength of query
+expansion and pruning. The initial screening reused contributions from
+the frozen Nemotron vectors to estimate the effect of individual changes.
+Approximate top-k screening can treat ties differently. The reported
+models were re-encoded in full and evaluated with stable ranking.
+
+Field weighting [10], term dependencies [11], statistical translation [17],
+context-sensitive impacts [14,15] and work on inference-free retrieval
+[18] motivated the design. Fixed-window evidence [22] offers a way to
+distinguish dispersed support from a burst of repetition. The graph
+experiments tested the effect of favoring reciprocal links and suppressing
+weaker ones. The final design retains the shared four-edge limit.
+The formulas are unsupervised heuristics whose constants were selected
+using benchmark results.
+
+A NumPy permutation seeded at 42 separately in each dataset selected 20
+queries for development, 260 in total. Both development and collection
+scores influenced the search. The other 389 queries provide a descriptive
+breakdown and cannot serve as an independent test. Many candidates were
+examined on a small benchmark. No relevance pair was used to train the
+model, derive dictionary associations or estimate corpus statistics.
+Judgments were used to measure retrieval and select rules. A new
+collection would be needed to estimate out-of-sample performance.
+
+The same vocabulary, probe templates, centering, neighbor count, pruning
+rules, scaling constants, length gates and hashing are used for all four
+adaptations. These choices were fixed before scoring the three transferred
+adaptations. Only the teacher outputs and statistics computed from those
+outputs differ.
+
+All 95% intervals are percentile intervals from 10,000 paired bootstrap
+resamples of query differences within each dataset, with seed 2026.
+They hold the datasets fixed. They do not account for design selection,
+new domains or possible exposure during teacher training.
+
+5. Results
+----------
+
+5.1  Full collection
+
+The last column is sparse minus original dense nDCG@10. Shimmer is an
+independent reference. The two recall columns use a cutoff of 100.
+
+    Teacher     Dense nDCG  Sparse nDCG   Dense R   Sparse R     Delta
+    Nemotron      0.698617     0.656897  0.891304   0.826687  -0.041720
+    DenseOn       0.674407     0.646382  0.881895   0.827006  -0.028026
+    RACINE        0.664926     0.636840  0.874254   0.829906  -0.028086
+    SimLM         0.562593     0.631231  0.786997   0.823772  +0.068637
+
+Shimmer achieved 0.582836 nDCG@10 and 0.817265 Recall@100. Sparse Nemotron
+reached 94.0% of dense Nemotron's nDCG@10 and closed
+64.0% of the gap between Shimmer and dense Nemotron. Its deficit
+relative to the full encoder is 0.041720 nDCG@10 and 0.064617 Recall@100.
+
+    Sparse teacher    Compared with   Wins/13     Delta   Paired 95% interval
+    Nemotron          Shimmer         12/13    +0.07406   [+0.05887, +0.08931]
+    Nemotron          Nemotron         4/13    -0.04172   [-0.06047, -0.02327]
+    DenseOn           Shimmer         11/13    +0.06355   [+0.04821, +0.07901]
+    DenseOn           DenseOn          4/13    -0.02803   [-0.04903, -0.00696]
+    RACINE            Shimmer         10/13    +0.05400   [+0.03874, +0.06914]
+    RACINE            RACINE           3/13    -0.02809   [-0.04908, -0.00713]
+    SimLM             Shimmer          9/13    +0.04840   [+0.03313, +0.06335]
+    SimLM             SimLM            9/13    +0.06864   [+0.04657, +0.09087]
+
+Wins count datasets on which the sparse mean was strictly higher.
+
+5.2  Dataset results
+
+D is the dense model. S is the static sparse conversion. Nemo denotes
+Nemotron. All models search the same documents in each dataset.
+
+nDCG@10
+Dataset          Shimmer   Nemo-D   Nemo-S DenseOn-D DenseOn-S RACINE-D RACINE-S  SimLM-D  SimLM-S
+ArguAna           0.38119  0.64658  0.62919  0.56714  0.62433  0.55166  0.58383  0.45691  0.58442
+ClimateFEVER      0.35187  0.37620  0.38460  0.48200  0.37233  0.39174  0.36007  0.24169  0.36324
+DBPedia           0.63573  0.69192  0.69522  0.67485  0.67774  0.69578  0.67997  0.58629  0.63263
+FEVER             0.83411  0.95841  0.93638  0.96066  0.93197  0.95355  0.92684  0.83673  0.92132
+FiQA2018          0.34041  0.74113  0.52036  0.64208  0.48511  0.62077  0.44548  0.40257  0.46081
+HotpotQA          0.83469  0.92591  0.91010  0.88056  0.90326  0.87947  0.90056  0.74410  0.87797
+MSMARCO           0.56834  0.62201  0.62933  0.64913  0.61885  0.64293  0.60891  0.68572  0.61124
+NFCorpus          0.34332  0.43232  0.36725  0.38419  0.36963  0.38182  0.37593  0.33036  0.35656
+NQ                0.54622  0.83660  0.64157  0.75113  0.62982  0.74513  0.62722  0.63962  0.62470
+QuoraRetrieval    0.92303  0.95978  0.92692  0.96839  0.90524  0.93701  0.90014  0.92507  0.91925
+SCIDOCS           0.32149  0.46892  0.33938  0.44390  0.34528  0.43383  0.32000  0.31904  0.30545
+SciFact           0.74991  0.83978  0.74767  0.79916  0.72886  0.80771  0.74349  0.61283  0.74089
+Touche2020        0.74655  0.58247  0.81169  0.56413  0.81055  0.60265  0.80647  0.53278  0.80752
+Macro mean        0.58284  0.69862  0.65690  0.67441  0.64638  0.66493  0.63684  0.56259  0.63123
+
+Recall@100
+Dataset          Shimmer   Nemo-D   Nemo-S DenseOn-D DenseOn-S RACINE-D RACINE-S  SimLM-D  SimLM-S
+ArguAna           0.90000  1.00000  1.00000  1.00000  1.00000  1.00000  1.00000  0.96000  1.00000
+ClimateFEVER      0.67600  0.77333  0.69033  0.80700  0.68533  0.78067  0.66033  0.64100  0.67367
+DBPedia           0.81616  0.89317  0.81680  0.83612  0.81663  0.87238  0.81527  0.74633  0.81331
+FEVER             1.00000  1.00000  1.00000  1.00000  1.00000  0.99000  1.00000  0.99333  1.00000
+FiQA2018          0.71375  0.98483  0.73859  0.95400  0.70459  0.89044  0.76725  0.70132  0.72342
+HotpotQA          0.95000  0.99000  0.94000  0.99000  0.97000  0.97000  0.96000  0.90000  0.95000
+MSMARCO           0.98000  1.00000  1.00000  1.00000  1.00000  1.00000  0.98000  1.00000  0.96000
+NFCorpus          0.24784  0.36644  0.23850  0.34550  0.24489  0.35074  0.25691  0.24169  0.24000
+NQ                0.92000  1.00000  0.92000  0.98000  0.92000  0.96000  0.95000  0.90000  0.94000
+QuoraRetrieval    1.00000  1.00000  1.00000  1.00000  1.00000  1.00000  1.00000  1.00000  1.00000
+SCIDOCS           0.63367  0.74767  0.65267  0.80033  0.64867  0.79033  0.63767  0.60267  0.63567
+SciFact           0.94000  1.00000  0.90000  0.96000  0.90000  0.94000  0.90000  0.82000  0.92000
+Touche2020        0.84702  0.83152  0.85004  0.79168  0.86097  0.82074  0.86135  0.72463  0.85297
+Macro mean        0.81726  0.89130  0.82669  0.88189  0.82701  0.87425  0.82991  0.78700  0.82377
+
+5.3  Controlled comparisons with Nemotron
+
+The default configuration is compact. The optional --controls flag adds
+three diagnostic variants under the same token and parameter budget.
+
+    baseline     All techniques except Section 2.9.
+    answer_only  Baseline plus the factual field F* in Section 2.9.
+    no_graph     Full model with semantic expansion disabled in stems
+                 and pair substitutions. Retain the same token priors.
+
+Dev, Rest and All are macro nDCG@10 for 260, 389 and 649 queries.
+R100 uses all queries. Delta is compact minus the row in nDCG@10.
+
+    Model                  Dev     Rest      All     R100     Delta     95% interval
+    Nemotron_sparse     0.65852  0.65582  0.65690  0.82669
+    baseline            0.64824  0.64510  0.64635  0.82446  +0.01055  [+0.00541, +0.01611]
+    answer_only         0.65092  0.65283  0.65206  0.82600  +0.00484  [+0.00148, +0.00844]
+    no_graph            0.63787  0.63740  0.63757  0.82584  +0.01932  [+0.01235, +0.02698]
+
+The selected model gained 0.010547 nDCG@10 and 0.002230 Recall@100 over
+the baseline. It improved ten datasets, tied two and lost 0.001208 on SciFact.
+The largest gain was on MSMARCO (+0.057292). Removing that dataset leaves
+an average gain of +0.006651 over the other twelve. Relative to the baseline,
+the factual field alone gained 0.005711. The remaining changes gained a further
+0.004836. Removing graph links cost 0.019324 against the full configuration.
+These conditional differences cannot be treated as independent effects.
+
+5.4  Index cost and limits
+
+A separate diagnostic followed work on static pruning [23]. For each
+document discard entries strictly below a fixed threshold after encoding.
+Query vectors stay unchanged. These are measurements of pruning the final
+vectors. No extra conversion profiles or index statistics are needed.
+
+    Threshold   Postings/document   nDCG@10    Recall@100
+         0            1,493.41      0.656897    0.826687
+         0.05         1,442.67      0.656040    0.826658
+         0.10         1,406.23      0.654397    0.826658
+         0.20         1,270.85      0.654308    0.826735
+         0.30         1,173.11      0.652083    0.827136
+
+Every tested positive threshold reduced nDCG@10. The selected model keeps
+all nonzero entries. The fixed lexical cues can favor definitions even
+for questions requiring detailed explanations. Rare-word decomposition,
+polysemy and the absence of contextual inference remain limitations.
+The two largest deficits relative to dense Nemotron occur on FiQA2018
+and NQ. A full retriever can still rank passages much better when relevant
+text expresses the same idea using very different words.
+
+6. Reproduction
+---------------
+
+The archive contains static_sparse.py, experiment.py and this report. Use
+a fresh Python 3.12 environment. The measured runs used an Apple Silicon
+Mac with 24 GB of memory.
+
+    python3.12 -m venv .venv
+    source .venv/bin/activate
+
+Install a PyTorch build suitable for the machine first. For NVIDIA GPUs
+use the CUDA wheel selected at https://pytorch.org/get-started/locally/
+and install accelerate for model placement. For Apple Silicon the measured
+versions were torch 2.16.0 and mlx 0.33.0. MLX is used only for the mixed
+precision Apple Nemotron backend. The remaining packages are common.
+
+    python -m pip install sentence-transformers==5.7.0 transformers==5.27.1 \
+        'model2vec[sparse]==0.13.0' model2vec-rs==0.6.1 wordfreq==3.1.1 PyStemmer==3.2.1 \
+        numpy==2.5.5 scipy==1.18.1 pyarrow==27.0.0 huggingface-hub==2.8.0 bm25s==0.3.17
+
+    # NVIDIA only, after installing a CUDA-enabled PyTorch build
+    python -m pip install accelerate
+
+    # Apple Silicon only, for Nemotron
+    python -m pip install mlx==0.33.0
+
+    # All four teachers, one conversion per teacher
+    python experiment.py
+
+    # Include the three comparisons in Section 5.3
+    python experiment.py --controls
+
+Automatic selection chooses the visible CUDA GPU with the most free
+memory, followed by Apple MPS and then CPU. Both the class constructor
+and the experiment accept auto, cuda, cuda:N, mps or cpu. To restrict
+a run, for example, use
+
+    python experiment.py --teachers Nemotron --device cuda:0 --controls
+
+On CUDA, the model uses PyTorch and Transformers. Native BF16 is preferred.
+If unavailable the code uses FP32 for Nemotron and FP16 for the smaller
+models. Use --fp32 to force full precision. For Nemotron, the loader
+budgets 2 GiB beyond its estimate of parameter storage. On smaller GPUs
+it requests Accelerate CPU offload, which requires sufficient host RAM
+and can be slow. The PyTorch encoder groups inputs by length with a
+4,096 padded-token budget, runs longer inputs individually and retries
+smaller batches after CUDA allocation failures. A single long input can
+still exceed memory. Masked mean pooling runs in float32. CUDA also
+accelerates blockwise nearest-neighbor search during model construction.
+Sparse vectors and their dot products use CPU routines on every platform.
+
+The evaluator downloads pinned models and public datasets on first use.
+Nemotron requires approximately 15.9 GB for weights alone. Allow extra
+space for model files, vector checkpoints and datasets. --offline expects
+local files. --root PATH changes the default nanobeir-cache directory.
+The JSON output is portable-results.json or portable-controls.json and
+contains per-query scores, dataset counts, model statistics and intervals.
+--rebuild recomputes sparse tables. Nemotron vector checkpoints are keyed
+by backend, precision, model revision, input role and ordered input texts.
+Repeat an interrupted command to resume. A fresh --root starts over.
+
+DenseOn uses float16 on MPS during conversion and bfloat16 for retrieval.
+RACINE and SimLM use bfloat16 on MPS throughout. For these three models,
+probe batch size is 512 and retrieval batch size is at most 32 with dynamic
+padding. Scoring uses float32. Hardware, precision and software can affect
+neighbor selection, thresholds and rankings. Sparse inference runs on CPU.
+
+Nemotron uses the original BF16 tensors. The MLX implementation loads one
+transformer layer at a time to limit memory use on the 24 GB Mac. It
+preserves the bidirectional mask and the checkpoint's rotary embedding
+configuration. Transformers emits a warning about apply_yarn_scaling.
+The local implementation uses the rotary frequencies computed by the
+pinned Transformers class. Pooling and normalization use float32.
+
+The run groups probes in chunks of 15,000 and documents in chunks of
+1,024. Within each chunk it sorts by length and uses up to 2,048 padded
+tokens per microbatch, with longer sequences processed individually.
+Several microbatches share each layer read. The query and document limits
+are 512 and 128 texts per microbatch, respectively. Neither weights nor
+activations are quantized to 8 or 4 bits. The 8B baseline is substantially
+more expensive than the other dense models. The CPU and --fp32 paths
+use PyTorch and require substantially more memory.
+
+Against the 16 example similarities on NVIDIA's model card [16], the
+maximum absolute deviation was 0.003874 and the mean deviation was 0.000535.
+Padded and single-text encodings produced the same four top choices.
+This check covers prompts, attention, pooling and scoring on those examples.
+It cannot guarantee numerical identity across all inputs and backends.
+
+RACINE requires model-specific tokenizer code. The loader verifies SHA-256
+digests of its reviewed tokenizer, normalizer and tokenizer configuration
+before enabling custom tokenization. SimLM uses the published PyTorch
+checkpoint with weights-only loading. All four model revisions are pinned
+in static_sparse.py. Shimmer and dataset revisions are in experiment.py.
+
+All measurements used Apple Silicon. The runs reused the four frozen
+query-derived tables and previously computed dense benchmark vectors.
+The runner computes both from the pinned models. The Nemotron table was
+also rebuilt from its saved query probes. All stored values matched.
+Fresh sparse encoding covered every query and document. A separate
+QuoraRetrieval check verified all twelve reported score rows with the
+runner, including all controls. The sparse tensor and SciPy scores agreed.
+Batching and save/reload behavior were checked, as was construction using
+a query-only teacher that rejects any call to its document method.
+
+No NVIDIA GPU was available. Device selection was checked with simulated
+CUDA availability and free-memory values. The PyTorch Nemotron path was
+tested on CPU using a small two-layer model with the real tokenizer,
+checking input prefixes, pooling and batch independence. Its nearest
+neighbor routine was also checked on CPU against a NumPy reference.
+These checks do not verify GPU kernels, memory use, offload, speed or
+rankings on NVIDIA hardware. Device and precision can affect tie-breaking
+and the selected neighbors. No GPU speedup is claimed.
+
+6.1  Python interface
+
+StaticSparseEncoder subclasses Sentence Transformers' SparseEncoder. Its
+constructor performs the conversion. Pass any of the following public IDs
+for automatic loading with the appropriate query interface.
+
+    nvidia/Nemotron-3-Embed-8B-BF16
+    lightonai/DenseOn
+    Linkup-Platform/linkup-racine-dense
+    intfloat/simlm-base-msmarco-finetuned
+
+Example
+
+    from static_sparse import StaticSparseEncoder
+
+    model = StaticSparseEncoder("nvidia/Nemotron-3-Embed-8B-BF16", device="auto")
+    model.save_static("lookup.npz")
+    model = StaticSparseEncoder.load_static("lookup.npz")
+    q = model.encode_query(["car"])
+    d = model.encode_document(["an automobile", "an orchard"])
+    print(model.similarity(q, d))
+    print(model.statistics())
+
+The constructor also accepts a SentenceTransformer, an object implementing
+encode_query(texts, batch_size=...), or a batch callable that supplies the
+teacher's query formatting, tokenization and pooling. For the two BERT-family custom
+local formats, pass NativeEncoder(path, name, "auto") as the teacher, with
+name equal to "RACINE" or "SimLM". Custom dictionaries require 2 to
+60,000 unique lowercase tokens. The default preprocessing assumes English.
+
+By default, the public encoding methods return sparse PyTorch tensors.
+NanoBEIRExperiment explicitly calls encode_query and encode_document
+with as_csr=True to use SciPy. Keep the outputs sparse. The optional
+Sentence Transformers max_active_dims path materializes a dense batch.
+
+References
+----------
+
+[1] R. Speer. wordfreq. Data sources and Zipf scale.
+    https://github.com/rspeer/wordfreq
+[2] Snowball. English stemming algorithm (Porter2).
+    https://snowballstem.org/algorithms/english/stemmer.html
+[3] LightOn. DenseOn model card and prompts.
+    https://huggingface.co/lightonai/DenseOn
+[4] MinishLab. Shimmer and Model2Vec.
+    https://huggingface.co/minishlab/shimmer
+    https://github.com/MinishLab/model2vec
+[5] Zeta Alpha. NanoBEIR collection.
+    https://huggingface.co/collections/zeta-alpha-ai/nanobeir
+[6] Sentence Transformers. Sparse encoding and retrieval evaluation.
+    https://sbert.net/docs/package_reference/sparse_encoder/model.html
+    https://sbert.net/docs/package_reference/sparse_encoder/evaluation.html
+[7] Y. Lv and C. Zhai. Lower-Bounding Term Frequency Normalization.
+    CIKM, 2011. https://doi.org/10.1145/2063576.2063584
+[8] Linkup Research. RACINE dense model, tokenizer and prompts.
+    https://huggingface.co/Linkup-Platform/linkup-racine-dense
+[9] L. Wang et al. SimLM. MS MARCO checkpoint and inference example.
+    https://huggingface.co/intfloat/simlm-base-msmarco-finetuned
+[10] S. Robertson and H. Zaragoza. The Probabilistic Relevance Framework:
+     BM25 and Beyond. Foundations and Trends in Information Retrieval, 2009.
+     https://www.staff.city.ac.uk/~sbrp622/papers/foundations_bm25_review.pdf
+[11] D. Metzler and W. B. Croft. A Markov Random Field Model for Term
+     Dependencies. SIGIR, 2005.
+     https://lintool.github.io/Ivory/docs/publications/Metzler_Croft_SIGIR2005.pdf
+[12] A. Iscen et al. Efficient Diffusion on Region Manifolds: Recovering
+     Small Objects with Compact CNN Representations. CVPR, 2017.
+     https://arxiv.org/abs/1611.05113
+[13] G. Salton and C. Buckley. Term-weighting approaches in automatic
+     text retrieval. Information Processing and Management, 1988.
+     https://doi.org/10.1016/0306-4573(88)90021-0
+[14] Z. Dai and J. Callan. Context-Aware Passage Term Weighting for
+     First Stage Retrieval. SIGIR, 2020.
+     https://www.cs.cmu.edu/~callan/Papers/sigir20-Zhuyun_Dai.pdf
+[15] A. Mallia et al. Learning Passage Impacts for Inverted Indexes.
+     SIGIR, 2021. https://arxiv.org/abs/2104.12016
+[16] NVIDIA. Nemotron-3-Embed-8B-BF16. Model card, configuration and
+     numerical examples. https://huggingface.co/nvidia/Nemotron-3-Embed-8B-BF16
+[17] A. Berger and J. Lafferty. Information Retrieval as Statistical
+     Translation. SIGIR, 1999.
+     https://www.cse.iitb.ac.in/~soumen/readings/papers/BergerL1999xlate.pdf
+[18] F. M. Nardini et al. Effective Inference-Free Retrieval for Learned
+     Sparse Representations. 2025. https://arxiv.org/abs/2505.01452
+[19] N. Chowdhury et al. Nearest Neighbor Normalization Improves Multimodal
+     Retrieval. EMNLP, 2024. https://aclanthology.org/2024.emnlp-main.1257/
+[20] Z. Lin et al. NeighborRetr: Balancing Hub Centrality in Cross-Modal
+     Retrieval. 2025. https://arxiv.org/abs/2503.10526
+[21] S.-H. Na. Two-Stage Document Length Normalization for Information
+     Retrieval. ACM TOIS, 2015. https://arxiv.org/abs/1502.04331
+
+[22] J. P. Callan. Passage-Level Evidence in Document Retrieval.
+     SIGIR, 1994. https://www.cs.cmu.edu/~callan/Papers/callan794.pdf
+[23] C. Lassance et al. A Static Pruning Study on Sparse Neural Retrievers.
+     2023. https://arxiv.org/abs/2304.12702
