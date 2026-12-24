@@ -1,4 +1,4 @@
-"""Evaluate Portable-Nemotron on SAE-SCALE's prepared BEIR and MS MARCO data."""
+"""Evaluate compact Nemotron or DenseOn sparse retrieval on SAE-SCALE data."""
 
 import argparse
 import fcntl
@@ -27,20 +27,48 @@ from evaluation.postings import SCALE, build_postings, canonical
 from evaluation.report import latency_stats, summarize, write_json
 
 
-def prepare(lookup, device):
+DEFAULTS = {
+    "Nemotron": (Path("runs/nemotron.npz"), Path("runs/portable")),
+    "DenseOn": (Path("runs/denseon.npz"), Path("runs/portable-denseon")),
+}
+
+
+def teacher_info(name):
+    from static_sparse import TEACHERS
+
+    model_id, revision = TEACHERS[name]
+    return {"teacher": name, "model_id": model_id, "revision": revision}
+
+
+def check_lookup(lookup, name):
+    """Keep the original NPZ format and bind new tables to their pinned teacher."""
+    meta = Path(f"{lookup}.json")
+    if meta.exists():
+        expected = {**teacher_info(name), "sha256": hashlib.sha256(lookup.read_bytes()).hexdigest()}
+        if json.loads(meta.read_text()) != expected:
+            raise ValueError(f"{lookup}: teacher, revision or lookup hash differs from {meta}")
+    elif name == "DenseOn":
+        raise ValueError(f"{lookup}: missing DenseOn metadata. Use a fresh --lookup with --prepare")
+
+
+def prepare(lookup, device, name="Nemotron"):
     """Compile the pinned query teacher once, in a different process from retrieval."""
-    from static_sparse import StaticSparseEncoder, TEACHERS
+    from static_sparse import StaticSparseEncoder
 
     if not lookup.exists():
-        teacher, revision = TEACHERS["Nemotron"]
+        info = teacher_info(name)
+        teacher, revision = info["model_id"], info["revision"]
         print(f"Compiling {teacher} at {revision} on {device}", flush=True)
-        model = StaticSparseEncoder(teacher, device=device, variant="compact")
+        model = StaticSparseEncoder(teacher, revision=revision, device=device, variant="compact")
         lookup.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=lookup.parent) as tmp:
             path = Path(tmp) / "lookup.npz"
             model.save_static(path)
             StaticSparseEncoder.load_static(path)
+            metadata = {**info, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+            write_json(Path(f"{lookup}.json"), metadata)
             path.replace(lookup)
+    check_lookup(lookup, name)
     load_model(lookup)
 
 
@@ -117,6 +145,7 @@ def signature(args, lookup):
     base = Path(__file__).resolve().parent
     code = [Path(__file__), base / "static_sparse.py", *sorted((base / "evaluation").glob("*.py"))]
     return {
+        **teacher_info(args.teacher),
         "lookup_sha256": hashlib.sha256(lookup.read_bytes()).hexdigest(),
         "code_sha256": hashlib.sha256(b"".join(p.read_bytes() for p in code)).hexdigest(),
         "host": socket.gethostname(), "warmup": args.warmup, "repeats": args.repeats,
@@ -126,7 +155,22 @@ def signature(args, lookup):
     }
 
 
+def mark_output(output, name):
+    """Keep custom output paths isolated too, including pre-DenseOn results."""
+    marker = output / "teacher.json"
+    teacher = teacher_info(name)
+    if marker.exists():
+        if json.loads(marker.read_text()) != teacher:
+            raise SystemExit(f"{output} belongs to another teacher. Choose another --output")
+    elif name == "DenseOn" and (
+            (output / "summary.json").exists() or any(output.rglob("results.json"))):
+        raise SystemExit(f"{output} contains legacy results. Choose another --output")
+    else:
+        write_json(marker, teacher)
+
+
 def run(args, names, lookup):
+    check_lookup(lookup, args.teacher)
     isolated_call(pisa.check_pisa)
     model = load_model(lookup)
     settings = signature(args, lookup)
@@ -153,12 +197,12 @@ def run(args, names, lookup):
             # A result marker is valid only after all of its query rows are saved.
             with tempfile.TemporaryDirectory(dir=args.scratch, prefix="portable-") as work:
                 row = evaluate_collection(name, model, args, Path(work), out)
-                saved = {**row, "signature": key, "elapsed_s": perf_counter() - start,
+                saved = {**row, "teacher": args.teacher, "signature": key, "elapsed_s": perf_counter() - start,
                          "slurm_job_id": os.environ.get("SLURM_JOB_ID")}
                 write_json(result, saved)
         records[name] = {k: v for k, v in saved.items() if k != "signature"}
         print(json.dumps(records[name]), flush=True)
-    summary = summarize(records, args.output)
+    summary = {**teacher_info(args.teacher), **summarize(records, args.output)}
     write_json(args.output / "summary.json", summary)
     for name in ("beir_14", "beir_15", MSMARCO):
         if name in summary:
@@ -166,12 +210,13 @@ def run(args, names, lookup):
     print(f"Saved {args.output / 'summary.json'}", flush=True)
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-root", type=Path, default=Path(os.environ.get(
         "DATA_ROOT", Path.home() / "sae-scale/data")))
-    parser.add_argument("--output", type=Path, default=Path("runs/portable"))
-    parser.add_argument("--lookup", type=Path, default=Path("runs/nemotron.npz"))
+    parser.add_argument("--teacher", choices=DEFAULTS, default="Nemotron")
+    parser.add_argument("--output", type=Path, help="Override the teacher-specific results directory")
+    parser.add_argument("--lookup", type=Path, help="Override the teacher-specific compact table")
     parser.add_argument("--scratch", type=Path, default=Path(
         os.environ.get("SLURM_TMPDIR") or tempfile.gettempdir()))
     parser.add_argument("--collections", nargs="+", help="Default: beir msmarco_v1")
@@ -182,23 +227,37 @@ def main():
     parser.add_argument("--force", action="store_true", help="Rerun completed collections")
     parser.add_argument("--prepare", action="store_true", help="Check data, compile lookup and exit")
     parser.add_argument("--device", default="cuda", help="Teacher device for --prepare only")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    lookup, output = DEFAULTS[args.teacher]
+    args.lookup = args.lookup or lookup
+    args.output = args.output or output
+    for other, (table, folder) in DEFAULTS.items():
+        if other != args.teacher and (args.lookup.resolve() == table.resolve()
+                                     or args.output.resolve() == folder.resolve()):
+            parser.error(f"Choose separate paths. {table} and {folder} are reserved for {other}")
     if min(args.workers, args.batch_size, args.repeats) < 1 or args.warmup < 0:
         parser.error("workers, batch-size, repeats must be positive and warmup nonnegative")
+    return args
+
+
+def main():
+    args = parse_args()
     names = resolve_collections(args.collections)
+    print(f"Teacher: {args.teacher}, lookup: {args.lookup}, output: {args.output}", flush=True)
     print(f"Data: {args.data_root}, {len(names)} corpora, scratch: {args.scratch}", flush=True)
     validate_data(args.data_root, names)
     if args.prepare:
-        prepare(args.lookup, args.device)
+        prepare(args.lookup, args.device, args.teacher)
     elif not args.lookup.is_file():
-        parser.error(f"Missing {args.lookup}. Run with --prepare first")
+        raise SystemExit(f"Missing {args.lookup}. Run with --prepare first")
     else:
         args.output.mkdir(parents=True, exist_ok=True)
         with (args.output / ".lock").open("a") as lock:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
-                parser.error(f"An evaluation is already writing {args.output}. Choose another --output")
+                raise SystemExit(f"An evaluation is already writing {args.output}. Choose another --output")
+            mark_output(args.output, args.teacher)
             run(args, names, args.lookup)
 
 
